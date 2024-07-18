@@ -199,7 +199,7 @@ accelerate launch --config_file examples/accelerate_configs/deepspeed_zero3.yaml
     --model_name_or_path EleutherAI/pythia-6.9b-deduped \
     --sft_model_path cleanrl/EleutherAI_pythia-6.9b-deduped__sft__tldr \
     --reward_model_path cleanrl/EleutherAI_pythia-6.9b-deduped__reward__tldr \
-    --local_rollout_forward_batch_size 2 \
+    --local_rollout_forward_batch_size 4 \
     --non_eos_penalty \
     --stop_token eos \
 ```
