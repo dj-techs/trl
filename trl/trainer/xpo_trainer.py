@@ -26,11 +26,7 @@ from transformers.utils import is_apex_available
 
 from ..models.utils import unwrap_model_for_generation
 from .online_dpo_trainer import OnlineDPOTrainer
-from .utils import (
-    empty_cache,
-    get_reward,
-    truncate_right,
-)
+from .utils import empty_cache, get_reward, truncate_right
 from .xpo_config import XPOConfig
 
 
@@ -63,6 +59,8 @@ class XPOTrainer(OnlineDPOTrainer):
             The dataset to use for evaluation.
         tokenizer (`transformers.PreTrainedTokenizerBase`):
             The tokenizer to use for training. This argument is required if you want to use the default data collator.
+        peft_config (`Dict`):
+            The peft config to use for training.
         compute_metrics (`Callable[[EvalPrediction], Dict]`, *optional*):
             The function to use to compute the metrics. Must take a `EvalPrediction` and return
             a dictionary string to metric values.
@@ -86,6 +84,7 @@ class XPOTrainer(OnlineDPOTrainer):
         train_dataset: Optional[Union[Dataset, IterableDataset]] = None,
         eval_dataset: Optional[Union[Dataset, Dict[str, Dataset]]] = None,
         tokenizer: Optional[PreTrainedTokenizerBase] = None,
+        peft_config: Optional[Dict] = None,
         compute_metrics: Optional[Callable[[EvalPrediction], Dict]] = None,
         callbacks: Optional[List[TrainerCallback]] = None,
         optimizers: Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR] = (None, None),
@@ -100,11 +99,14 @@ class XPOTrainer(OnlineDPOTrainer):
             train_dataset=train_dataset,
             eval_dataset=eval_dataset,
             tokenizer=tokenizer,
+            peft_config=peft_config,
             compute_metrics=compute_metrics,
             callbacks=callbacks,
             optimizers=optimizers,
             preprocess_logits_for_metrics=preprocess_logits_for_metrics,
         )
+
+        self._alpha = self.args.alpha
 
         # Overwrite the stats dictionary to include XPO specific statistics
         self.stats = {
@@ -127,9 +129,19 @@ class XPOTrainer(OnlineDPOTrainer):
             # Replace "contain_eos_token" by "model_contain_eos_token" and "ref_contain_eos_token"
             "val/model_contain_eos_token": [],
             "val/ref_contain_eos_token": [],
+            "alpha": [],
+            "beta": [],
         }
 
-    def _generate_completions(self, model, ref_model, prompts):
+    @property
+    def alpha(self):
+        if isinstance(self._alpha, list):
+            epoch = self.state.epoch
+            return self._alpha[epoch] if epoch < len(self._alpha) else self._alpha[-1]
+        else:
+            return self._alpha
+
+    def _generate_completions(self, prompts, model):
         with unwrap_model_for_generation(model, self.accelerator) as unwrapped_model:
             model_output = unwrapped_model.generate(
                 input_ids=prompts["input_ids"],
@@ -137,6 +149,7 @@ class XPOTrainer(OnlineDPOTrainer):
                 generation_config=self.generation_config,
             )
 
+        ref_model = model if self.ref_model is None else self.ref_model
         with torch.no_grad(), unwrap_model_for_generation(ref_model, self.accelerator) as unwrapped_ref_model:
             ref_output = unwrapped_ref_model.generate(
                 input_ids=prompts["input_ids"],
@@ -172,14 +185,13 @@ class XPOTrainer(OnlineDPOTrainer):
         return model_data, ref_data
 
     def _compute_rewards(self, model_data, ref_data, context_length):
-        all_input_ids = torch.cat([model_data["input_ids"], ref_data["input_ids"]], dim=0)
-
         with torch.no_grad():
-            _, all_scores, _ = get_reward(
-                self.reward_model, all_input_ids, self.tokenizer.pad_token_id, context_length
+            _, model_scores, _ = get_reward(
+                self.reward_model, model_data["input_ids"], self.tokenizer.pad_token_id, context_length
             )
-
-        model_scores, ref_scores = all_scores.chunk(2)
+            _, ref_scores, _ = get_reward(
+                self.reward_model, ref_data["input_ids"], self.tokenizer.pad_token_id, context_length
+            )
 
         # Apply EOS penalty if needed
         if self.args.missing_eos_penalty is not None:
@@ -190,7 +202,7 @@ class XPOTrainer(OnlineDPOTrainer):
 
         return model_scores, ref_scores
 
-    def _compute_logprobs(self, model, ref_model, model_data, ref_data, context_length):
+    def _compute_logprobs(self, model, model_data, ref_data, context_length):
         def compute_logprobs_for_data(m, data):
             output = m(data["input_ids"], attention_mask=data["attention_mask"])
             logits = output.logits[:, context_length - 1 : -1]
@@ -205,8 +217,13 @@ class XPOTrainer(OnlineDPOTrainer):
 
         # Compute logprobs for reference model completions
         with torch.no_grad():
-            ref_logprobs_model_data = compute_logprobs_for_data(ref_model, model_data)
-            ref_logprobs_ref_data = compute_logprobs_for_data(ref_model, ref_data)
+            if self.ref_model is None:
+                with model.disable_adapter():
+                    ref_logprobs_model_data = compute_logprobs_for_data(model, model_data)
+                    ref_logprobs_ref_data = compute_logprobs_for_data(model, ref_data)
+            else:
+                ref_logprobs_model_data = compute_logprobs_for_data(self.ref_model, model_data)
+                ref_logprobs_ref_data = compute_logprobs_for_data(self.ref_model, ref_data)
 
         # Mask padding tokens
         model_padding_mask = model_data["attention_mask"][:, context_length:] == 0
@@ -244,14 +261,14 @@ class XPOTrainer(OnlineDPOTrainer):
         logits = chosen_log_ratios - rejected_log_ratios
 
         if self.args.loss_type == "sigmoid":
-            dpo_losses = -F.logsigmoid(self.args.beta * logits)
+            dpo_losses = -F.logsigmoid(self.beta * logits)
         elif self.args.loss_type == "ipo":
-            dpo_losses = (logits - 1 / (2 * self.args.beta)) ** 2
+            dpo_losses = (logits - 1 / (2 * self.beta)) ** 2
         else:
             raise NotImplementedError(f"invalid loss type {self.args.loss_type}")
 
         # Compute XPO specific loss
-        xpo_losses = self.args.alpha * model_logprobs_ref_data_sum
+        xpo_losses = self.alpha * model_logprobs_ref_data_sum
 
         # Total loss
         loss = (dpo_losses + xpo_losses).mean()
@@ -307,8 +324,8 @@ class XPOTrainer(OnlineDPOTrainer):
 
         # Log rewards
         # Compute various statistics
-        chosen_rewards = chosen_log_ratios * self.args.beta
-        rejected_rewards = rejected_log_ratios * self.args.beta
+        chosen_rewards = chosen_log_ratios * self.beta
+        rejected_rewards = rejected_log_ratios * self.beta
         self.stats["rewards/chosen"].append(gather_mean(chosen_rewards.mean()))
         self.stats["rewards/rejected"].append(gather_mean(rejected_rewards.mean()))
 
@@ -338,10 +355,12 @@ class XPOTrainer(OnlineDPOTrainer):
         self.stats["val/model_contain_eos_token"].append(gather_mean(model_eos.float()))
         self.stats["val/ref_contain_eos_token"].append(gather_mean(ref_eos.float()))
 
+        # Log alpha and beta
+        self.stats["alpha"].append(self.alpha)
+        self.stats["beta"].append(self.beta)
+
     def training_step(self, model: nn.Module, inputs: Dict[str, Union[torch.Tensor, Any]]) -> torch.Tensor:
         model.train()
-        ref_model = self.ref_model
-        ref_model.eval()
 
         # need the prompt_ only
         inputs = self._prepare_inputs(inputs)
@@ -353,7 +372,7 @@ class XPOTrainer(OnlineDPOTrainer):
         del inputs
 
         # Sample completions from both the model and the reference model
-        model_output, ref_output = self._generate_completions(model, ref_model, prompts)
+        model_output, ref_output = self._generate_completions(prompts, model)
 
         # Process model completions
         model_data, ref_data = self._process_completions(model_output, ref_output, prompts)
@@ -363,7 +382,7 @@ class XPOTrainer(OnlineDPOTrainer):
 
         # Compute logprobs
         model_logprobs_model_data, model_logprobs_ref_data, ref_logprobs_ref_data, ref_logprobs_model_data = (
-            self._compute_logprobs(model, ref_model, model_data, ref_data, context_length)
+            self._compute_logprobs(model, model_data, ref_data, context_length)
         )
 
         # Compute loss
